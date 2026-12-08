@@ -9,7 +9,7 @@ from sqlalchemy import (
     Column, Integer, String, Text, Boolean, DateTime, ForeignKey, LargeBinary,
     UniqueConstraint, func,
 )
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, deferred
 from app.database import Base
 
 
@@ -63,6 +63,7 @@ class OnboardingModule(Base):
     title = Column(String(300), nullable=False)
     body = Column(Text, nullable=False, default="")
     estimated_minutes = Column(Integer, nullable=True)
+    video_i18n = Column(Text, nullable=True)   # JSON {"pl": "https://youtu.be/...", "en": "..."}; film YouTube per język
     sort_order = Column(Integer, nullable=False, default=0)
     is_active = Column(Boolean, nullable=False, default=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -76,6 +77,22 @@ class OnboardingModule(Base):
     translations = relationship(
         "OnboardingModuleTranslation", back_populates="module", cascade="all, delete-orphan",
     )
+
+    @property
+    def videos(self) -> dict:
+        if not self.video_i18n:
+            return {}
+        try:
+            import json
+            data = json.loads(self.video_i18n)
+            return {k: v for k, v in data.items() if v} if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def video_for(self, lang: str) -> str | None:
+        """Link do filmu w języku pracownika; brak wersji = polska, potem jakakolwiek."""
+        v = self.videos
+        return v.get(lang) or v.get("pl") or next(iter(v.values()), None)
 
 
 class OnboardingModuleTranslation(Base):
@@ -99,7 +116,9 @@ class OnboardingAttachment(Base):
     filename = Column(String(300), nullable=False)
     content_type = Column(String(100), nullable=False)
     size = Column(Integer, nullable=False, default=0)
-    data = Column(LargeBinary, nullable=False)
+    # deferred: treść pliku czytamy tylko przy pobraniu (inaczej każda strona ciągnie wszystkie PDF-y z bazy)
+    data = deferred(Column(LargeBinary, nullable=False))
+    lang = Column(String(5), nullable=True)   # pl / en / uk / es / ru; puste = plik dla wszystkich języków
     caption = Column(String(300), nullable=True)
     caption_i18n = Column(Text, nullable=True)   # JSON {"en": "...", "uk": "..."}; brak = caption PL
     sort_order = Column(Integer, nullable=False, default=0)

@@ -41,7 +41,7 @@
                     <div class="font-semibold text-gray-800">{{ m.title }}</div>
                     <div class="text-xs text-gray-400">
                         {% if m.estimated_minutes %}{{ m.estimated_minutes }} min · {% endif %}
-                        {{ m.attachments|length }} załączników ·
+                        {{ m.attachments|length }} załączników ·{% if m.videos %} film: {% for l in SUPPORTED_LANGS if m.videos.get(l) %}<span class="text-green-600">{{ LANG_LABELS[l] }}</span> {% endfor %}·{% endif %}
                         tłumaczenia: {% for l in SUPPORTED_LANGS if l != 'pl' %}<span class="{% if m.translations|selectattr('lang', 'equalto', l)|list %}text-green-600{% else %}text-gray-300{% endif %}">{{ LANG_LABELS[l] }}</span> {% endfor %}
                     </div>
                 </div>
@@ -63,6 +63,12 @@
             <div class="border border-gray-200 rounded-lg p-2 text-xs text-gray-600 flex items-center gap-2 bg-gray-50">
                 {% if a.is_image %}<img src="/admin/{{ tenant.id }}/onboarding/attachments/{{ a.id }}" class="h-12 w-12 object-cover rounded">{% else %}<span class="text-red-500 font-semibold">PDF</span>{% endif %}
                 <a href="/admin/{{ tenant.id }}/onboarding/attachments/{{ a.id }}" target="_blank" class="hover:underline max-w-[160px] truncate">{{ a.filename }}</a>
+                <form method="post" action="/admin/{{ tenant.id }}/onboarding/attachments/{{ a.id }}/lang">
+                    <select name="lang" onchange="this.form.submit()" title="Język pliku. Pracownik widzi plik w swoim języku, a gdy go nie ma, wersję polską." class="border border-gray-200 rounded px-1 py-0.5 text-xs bg-white">
+                        <option value="">wszyscy</option>
+                        {% for l in SUPPORTED_LANGS %}<option value="{{ l }}" {% if a.lang == l %}selected{% endif %}>{{ LANG_LABELS[l] }}</option>{% endfor %}
+                    </select>
+                </form>
                 <form method="post" action="/admin/{{ tenant.id }}/onboarding/attachments/{{ a.id }}/delete" onsubmit="return confirm('Usunąć plik?')"><button class="text-red-400 hover:text-red-600">✕</button></form>
             </div>
             {% endfor %}
@@ -77,6 +83,21 @@
                 <input name="estimated_minutes" type="number" min="1" value="{{ m.estimated_minutes or '' }}" placeholder="Szacowany czas (min)" class="border border-gray-300 rounded-lg px-3 py-2">
                 <input type="file" name="files" multiple accept="image/*,application/pdf" class="text-xs text-gray-500 file:mr-3 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:bg-blue-50 file:text-blue-700">
             </div>
+            <div class="border border-gray-200 rounded-lg p-3 space-y-2">
+                <div class="text-xs font-medium text-gray-600">Film z YouTube (opcjonalnie). Wklej link do filmu, osobno dla każdej wersji językowej. Film może być ustawiony jako „Niepubliczny”.</div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {% for l in SUPPORTED_LANGS %}
+                    <label class="flex items-center gap-2 text-xs text-gray-500"><span class="w-8 shrink-0 font-semibold">{{ LANG_LABELS[l] }}</span><input name="video_{{ l }}" value="{{ m.videos.get(l, '') }}" placeholder="https://youtu.be/..." class="flex-1 border border-gray-300 rounded-lg px-3 py-1.5 text-xs"></label>
+                    {% endfor %}
+                </div>
+                <div class="text-xs text-gray-400">Brak linku w danym języku = pracownik zobaczy wersję polską.</div>
+            </div>
+            <label class="flex items-center gap-2 text-xs text-gray-500">Język dodawanych plików:
+                <select name="files_lang" class="border border-gray-300 rounded-lg px-2 py-1 text-xs bg-white">
+                    <option value="">wszyscy (plik wspólny)</option>
+                    {% for l in SUPPORTED_LANGS %}<option value="{{ l }}">{{ LANG_NAMES[l] }}</option>{% endfor %}
+                </select>
+            </label>
             <div class="text-xs text-gray-400">Akapity oddzielaj pustą linią. Lista: każda linia zaczyna się od „- ". Krótka linia bez kropki = śródtytuł. „[plik 2]" w osobnej linii wstawia drugi załącznik w tym miejscu. Nowe pliki dodają się do istniejących.</div>
             <button type="submit" class="bg-blue-600 text-white rounded-lg px-4 py-2 font-medium hover:bg-blue-700">Zapisz moduł</button>
         </form>
@@ -112,6 +133,21 @@
             <input name="estimated_minutes" type="number" min="1" placeholder="Szacowany czas (min)" class="border border-gray-300 rounded-lg px-3 py-2">
             <input type="file" name="files" multiple accept="image/*,application/pdf" class="text-xs text-gray-500 file:mr-3 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:bg-blue-50 file:text-blue-700">
         </div>
+        <div class="border border-gray-200 rounded-lg p-3 space-y-2">
+            <div class="text-xs font-medium text-gray-600">Film z YouTube (opcjonalnie). Wklej link do filmu, osobno dla każdej wersji językowej. Film może być ustawiony jako „Niepubliczny”.</div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {% for l in SUPPORTED_LANGS %}
+                <label class="flex items-center gap-2 text-xs text-gray-500"><span class="w-8 shrink-0 font-semibold">{{ LANG_LABELS[l] }}</span><input name="video_{{ l }}" value="" placeholder="https://youtu.be/..." class="flex-1 border border-gray-300 rounded-lg px-3 py-1.5 text-xs"></label>
+                {% endfor %}
+            </div>
+            <div class="text-xs text-gray-400">Brak linku w danym języku = pracownik zobaczy wersję polską.</div>
+        </div>
+        <label class="flex items-center gap-2 text-xs text-gray-500">Język dodawanych plików:
+            <select name="files_lang" class="border border-gray-300 rounded-lg px-2 py-1 text-xs bg-white">
+                <option value="">wszyscy (plik wspólny)</option>
+                {% for l in SUPPORTED_LANGS %}<option value="{{ l }}">{{ LANG_NAMES[l] }}</option>{% endfor %}
+            </select>
+        </label>
         <button type="submit" class="bg-blue-600 text-white rounded-lg px-5 py-2 font-medium hover:bg-blue-700">Dodaj moduł</button>
     </form>
 </div>

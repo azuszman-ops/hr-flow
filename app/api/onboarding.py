@@ -8,6 +8,7 @@ get_db, get_authed_tenant, Tenant, Employee, send_whatsapp, validate_phone.
 Trasy admina:  /admin/{tenant_id}/onboarding/...
 Trasy pracownika: /o/{slug}/...
 """
+import json
 import os
 import re
 from datetime import datetime
@@ -19,7 +20,7 @@ from fastapi.templating import Jinja2Templates
 from markupsafe import Markup, escape
 from sqlalchemy import select, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import selectinload, undefer
 
 from app.database import get_db
 from app.auth import get_authed_tenant
@@ -97,6 +98,24 @@ def render_parts(text: str, attachments: list | None = None) -> list[dict]:
     return parts
 
 
+YOUTUBE_ID = re.compile(r"(?:youtu\.be/|youtube(?:-nocookie)?\.com/(?:watch\?(?:.*&)?v=|embed/|shorts/|live/))([A-Za-z0-9_-]{11})")
+
+
+def youtube_id(url: str | None) -> str | None:
+    """Link YouTube w dowolnej postaci (watch, youtu.be, shorts, embed) -> 11-znakowe ID filmu."""
+    m = YOUTUBE_ID.search(url or "")
+    return m.group(1) if m else None
+
+
+def attachments_for(mod: OnboardingModule, lang: str) -> list:
+    """Załączniki modułu dla języka pracownika. Pliki bez języka widzą wszyscy; z plików oznaczonych
+    językiem pokazujemy wersję pracownika, a gdy jej nie ma, polską."""
+    atts = [a for a in mod.attachments if a.is_image or a.is_pdf]
+    langs = {a.lang for a in atts if a.lang}
+    pick = lang if lang in langs else ("pl" if "pl" in langs else None)
+    return [a for a in atts if not a.lang or a.lang == pick]
+
+
 def render_body(text: str) -> Markup:
     """Prosty tekst -> HTML (bez załączników). Wszystko escapowane."""
     return Markup("".join(str(p["html"]) for p in render_parts(text) if p["type"] == "html"))
@@ -159,6 +178,8 @@ async def _ensure_schema(db: AsyncSession):
         return
     await db.execute(text("ALTER TABLE onboarding_settings ADD COLUMN IF NOT EXISTS help_phone VARCHAR(40)"))
     await db.execute(text("ALTER TABLE onboarding_attachments ADD COLUMN IF NOT EXISTS caption_i18n TEXT"))
+    await db.execute(text("ALTER TABLE onboarding_attachments ADD COLUMN IF NOT EXISTS lang VARCHAR(5)"))
+    await db.execute(text("ALTER TABLE onboarding_modules ADD COLUMN IF NOT EXISTS video_i18n TEXT"))
     await db.commit()
     _SCHEMA_READY = True
 
@@ -531,7 +552,23 @@ async def ob_admin_segment(request: Request, tenant_id: int, segment_id: int,
     })
 
 
-async def _store_uploads(db: AsyncSession, module: OnboardingModule, files: list[UploadFile], order: int = 0) -> list[str]:
+def _file_lang(raw: str | None) -> str | None:
+    raw = (raw or "").strip().lower()
+    return raw if raw in SUPPORTED_LANGS else None
+
+
+def _videos_json(form) -> str | None:
+    """Pola video_pl, video_en... z formularza -> JSON; zapisujemy tylko poprawne linki YouTube."""
+    out = {}
+    for l in SUPPORTED_LANGS:
+        url = (form.get(f"video_{l}") or "").strip()
+        if url and youtube_id(url):
+            out[l] = url
+    return json.dumps(out, ensure_ascii=False) if out else None
+
+
+async def _store_uploads(db: AsyncSession, module: OnboardingModule, files: list[UploadFile], order: int = 0,
+                         lang: str | None = None) -> list[str]:
     errors = []
     for f in files or []:
         if not f or not f.filename:
@@ -546,14 +583,14 @@ async def _store_uploads(db: AsyncSession, module: OnboardingModule, files: list
             continue
         order += 1
         db.add(OnboardingAttachment(module_id=module.id, filename=f.filename, content_type=ctype,
-                                    size=len(data), data=data, sort_order=order))
+                                    size=len(data), data=data, sort_order=order, lang=lang))
     return errors
 
 
 @router.post("/admin/{tenant_id}/onboarding/segments/{segment_id}/modules")
 async def ob_admin_module_create(request: Request, tenant_id: int, segment_id: int,
                                  title: str = Form(...), body: str = Form(""), estimated_minutes: int = Form(None),
-                                 files: list[UploadFile] = File(None),
+                                 files: list[UploadFile] = File(None), files_lang: str = Form(""),
                                  db: AsyncSession = Depends(get_db), tenant: Tenant = Depends(get_authed_tenant)):
     require_visible(request, tenant_id)
     await require_editor(request, tenant_id, db, tenant)
@@ -563,10 +600,11 @@ async def ob_admin_module_create(request: Request, tenant_id: int, segment_id: i
     n = (await db.execute(select(func.count(OnboardingModule.id))
                           .where(OnboardingModule.segment_id == segment_id))).scalar() or 0
     mod = OnboardingModule(segment_id=segment_id, title=title.strip(), body=body.strip(),
-                           estimated_minutes=estimated_minutes or None, sort_order=n + 1)
+                           estimated_minutes=estimated_minutes or None, sort_order=n + 1,
+                           video_i18n=_videos_json(await request.form()))
     db.add(mod)
     await db.flush()
-    errors = await _store_uploads(db, mod, files, order=0)
+    errors = await _store_uploads(db, mod, files, order=0, lang=_file_lang(files_lang))
     await db.commit()
     q = "?err=" + "; ".join(errors) if errors else "?msg=Dodano+moduł"
     return RedirectResponse(f"/admin/{tenant_id}/onboarding/segments/{segment_id}{q}", status_code=303)
@@ -587,13 +625,19 @@ async def _get_module(db: AsyncSession, tenant_id: int, module_id: int) -> Onboa
 @router.post("/admin/{tenant_id}/onboarding/modules/{module_id}/edit")
 async def ob_admin_module_edit(request: Request, tenant_id: int, module_id: int,
                                title: str = Form(...), body: str = Form(""), estimated_minutes: int = Form(None),
-                               files: list[UploadFile] = File(None),
+                               files: list[UploadFile] = File(None), files_lang: str = Form(""),
                                db: AsyncSession = Depends(get_db), tenant: Tenant = Depends(get_authed_tenant)):
     require_visible(request, tenant_id)
     await require_editor(request, tenant_id, db, tenant)
     mod = await _get_module(db, tenant_id, module_id)
     mod.title, mod.body, mod.estimated_minutes = title.strip(), body.strip(), estimated_minutes or None
-    errors = await _store_uploads(db, mod, files, order=len(mod.attachments))
+    form = await request.form()
+    bad = [LANG_LABELS[l] for l in SUPPORTED_LANGS
+           if (form.get(f"video_{l}") or "").strip() and not youtube_id(form.get(f"video_{l}"))]
+    mod.video_i18n = _videos_json(form)
+    errors = await _store_uploads(db, mod, files, order=len(mod.attachments), lang=_file_lang(files_lang))
+    if bad:
+        errors.append("link do filmu nie wygląda na YouTube (" + ", ".join(bad) + ")")
     await db.commit()
     q = "?err=" + "; ".join(errors) if errors else "?msg=Zapisano+moduł"
     return RedirectResponse(f"/admin/{tenant_id}/onboarding/segments/{mod.segment_id}{q}#m{module_id}", status_code=303)
@@ -666,6 +710,29 @@ async def ob_admin_attachment_delete(request: Request, tenant_id: int, attachmen
     return RedirectResponse(f"/admin/{tenant_id}/onboarding/segments/{mod.segment_id}#m{mod.id}", status_code=303)
 
 
+@router.post("/admin/{tenant_id}/onboarding/attachments/{attachment_id}/lang")
+async def ob_admin_attachment_lang(request: Request, tenant_id: int, attachment_id: int, lang: str = Form(""),
+                                   db: AsyncSession = Depends(get_db), tenant: Tenant = Depends(get_authed_tenant)):
+    """Oznacza plik językiem (pracownik widzi wersję w swoim języku); puste = plik dla wszystkich."""
+    require_visible(request, tenant_id)
+    await require_editor(request, tenant_id, db, tenant)
+    att = await db.get(OnboardingAttachment, attachment_id)
+    if not att:
+        raise HTTPException(404)
+    mod = await _get_module(db, tenant_id, att.module_id)
+    att.lang = _file_lang(lang)
+    await db.commit()
+    return RedirectResponse(f"/admin/{tenant_id}/onboarding/segments/{mod.segment_id}#m{mod.id}", status_code=303)
+
+
+async def _load_attachment(db: AsyncSession, attachment_id: int) -> OnboardingAttachment | None:
+    """Załącznik razem z treścią pliku (kolumna data jest deferred)."""
+    return (await db.execute(
+        select(OnboardingAttachment).where(OnboardingAttachment.id == attachment_id)
+        .options(undefer(OnboardingAttachment.data))
+    )).scalar_one_or_none()
+
+
 def _attachment_response(att: OnboardingAttachment, download: bool = False) -> Response:
     disp = "attachment" if download else "inline"
     return Response(content=att.data, media_type=att.content_type, headers={
@@ -678,7 +745,7 @@ def _attachment_response(att: OnboardingAttachment, download: bool = False) -> R
 @router.get("/admin/{tenant_id}/onboarding/attachments/{attachment_id}")
 async def ob_admin_attachment(tenant_id: int, attachment_id: int, db: AsyncSession = Depends(get_db),
                               tenant: Tenant = Depends(get_authed_tenant)):
-    att = await db.get(OnboardingAttachment, attachment_id)
+    att = await _load_attachment(db, attachment_id)
     if not att:
         raise HTTPException(404)
     await _get_module(db, tenant_id, att.module_id)   # sprawdza, że plik należy do tego tenanta
@@ -905,9 +972,10 @@ async def ob_emp_module(request: Request, slug: str, module_id: int, db: AsyncSe
     if item["state"] == "locked":
         return RedirectResponse(f"/o/{slug}/start?locked=1", status_code=303)
     nxt = next((it for it in items if it["i"] == item["i"] + 1), None)
-    parts = render_parts(item["body"], [a for a in item["m"].attachments if a.is_image or a.is_pdf])
+    parts = render_parts(item["body"], attachments_for(item["m"], lang))
     return templates.TemplateResponse("onboarding/emp_module.html", _emp_ctx(
         request, tenant, settings, lang, person=person, items=items, item=item, nxt=nxt, n=len(items), parts=parts,
+        video_id=youtube_id(item["m"].video_for(lang)),
     ))
 
 
@@ -959,7 +1027,7 @@ async def ob_emp_file(request: Request, slug: str, attachment_id: int, db: Async
     person = await _current_person(request, db, tenant)
     if not person:
         raise HTTPException(403)
-    att = await db.get(OnboardingAttachment, attachment_id)
+    att = await _load_attachment(db, attachment_id)
     if not att:
         raise HTTPException(404)
     allowed = {m.id for m in (person.segment.modules if person.segment else [])}
